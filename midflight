@@ -1,0 +1,253 @@
+#!/bin/bash
+# midflight: checkpoint a running Postgres with CRIU, open transactions and
+# all, and restore any number of copies of that moment.
+set -euo pipefail
+
+MIDFLIGHT_HOME=${MIDFLIGHT_HOME:-/var/lib/midflight}
+MIDFLIGHT_USER=${MIDFLIGHT_USER:-postgres}
+CRIU=${CRIU:-criu}
+PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)}
+
+# Every instance sees its own files at this path, see "How it works" in the README.
+LIVE=$MIDFLIGHT_HOME/live
+
+die() {
+	echo "midflight: $*" >&2
+	exit 1
+}
+
+usage() {
+	cat >&2 <<USAGE
+Usage:
+  midflight template NAME [SEED.sql [SESSION.sql ...]]
+        start Postgres, load SEED.sql, run each SESSION.sql in a session
+        that stays connected, then checkpoint everything
+  midflight clone TEMPLATE NAME     restore a copy of a template, prints its socket directory
+  midflight tell CLONE SESSION SQL  run SQL in a restored session, prints the output
+  midflight drop NAME               stop a clone and delete it
+  midflight list                    show templates and clones
+
+A new connection to a clone: psql -h \$(midflight clone TEMPLATE NAME) -U postgres
+USAGE
+	exit 1
+}
+
+check_name() {
+	[[ $1 =~ ^[A-Za-z0-9_-]+$ ]] || die "bad name '$1', use letters, digits, - and _"
+}
+
+as_user() {
+	setpriv --reuid "$MIDFLIGHT_USER" --regid "$MIDFLIGHT_USER" --init-groups "$@"
+}
+
+sql() {
+	local dir=$1
+	shift
+	"$PGBIN/psql" -X -q -v ON_ERROR_STOP=1 -h "$dir" -U postgres "$@"
+}
+
+# Wait for Postgres on a socket directory, give up when the process $2 dies.
+wait_ready() {
+	local i
+	for i in $(seq 500); do
+		"$PGBIN/pg_isready" -q -h "$1" -U postgres && return 0
+		kill -0 "$2" 2>/dev/null || return 1
+		sleep 0.02
+	done
+	return 1
+}
+
+# Send the SQL on stdin to a session of the instance in $1. Returns when the
+# session has run all of it, or when it is stuck behind a lock.
+tell() {
+	local dir=$1 name=$2 mark="midflight-done-$$-$RANDOM" seen state idle=0
+	local in=$dir/sessions/$name.in out=$dir/sessions/$name.out
+
+	[ -p "$in" ] || die "no session $name"
+	seen=$(stat -c %s "$out")
+	# Read-write, so that this doesn't block when nobody reads the FIFO.
+	{
+		cat
+		printf '\n\\echo %s\n' "$mark"
+	} 1<>"$in"
+
+	while [ "$idle" -lt 250 ]; do
+		if tail -c "+$((seen + 1))" "$out" | grep -qx "$mark"; then
+			tail -c "+$((seen + 1))" "$out" | grep -vx "$mark" || true
+			return 0
+		fi
+		state=$(sql "$dir/run" -At -c "select case when wait_event_type = 'Lock' then 'lock' else state end
+			from pg_stat_activity where application_name = '$name'")
+		if [ "$state" = lock ]; then
+			echo "session $name is waiting for a lock" >&2
+			return 0
+		fi
+		# A statement may run for as long as it likes, only idling counts.
+		[ "$state" = active ] || idle=$((idle + 1))
+		sleep 0.02
+	done
+	die "session $name doesn't answer, see $out"
+}
+
+cmd_template() {
+	[ $# -ge 1 ] || usage
+	local name=$1 seed=${2:-} t pid f s sessions=()
+	shift
+	[ $# -eq 0 ] || shift
+	check_name "$name"
+	t=$MIDFLIGHT_HOME/templates/$name
+	for f in ${seed:+"$seed"} "$@"; do
+		[ -r "$f" ] || die "can't read $f"
+	done
+	for f in "$@"; do
+		s=$(basename "$f" .sql)
+		check_name "$s"
+		sessions+=("$s")
+	done
+	[ ! -e "$t/ready" ] || die "template $name already exists"
+	# What a failed attempt left behind.
+	rm -rf "$t"
+
+	mkdir -p "$LIVE" "$t/inst/data" "$t/inst/run" "$t/inst/sessions" "$t/img"
+	for s in "${sessions[@]}"; do
+		mkfifo "$t/inst/sessions/$s.in"
+	done
+
+	# The root of the process tree that CRIU checkpoints: Postgres, and one
+	# psql per session that reads its SQL from a FIFO.
+	cat >"$t/inst/init.sh" <<INIT
+cd $LIVE
+$PGBIN/postgres -D data >log 2>&1 &
+until $PGBIN/pg_isready -q -h $LIVE/run -U postgres; do
+	kill -0 \$! || exit 1
+	sleep 0.02
+done
+for s in "\$@"; do
+	PGAPPNAME=\$s $PGBIN/psql -X -q -At -h $LIVE/run -U postgres <>sessions/\$s.in >sessions/\$s.out 2>&1 &
+done
+wait
+INIT
+	chown -R "$MIDFLIGHT_USER": "$t/inst"
+
+	as_user "$PGBIN/initdb" -D "$t/inst/data" -A trust >"$t/initdb.log" 2>&1 ||
+		die "initdb failed, see $t/initdb.log"
+	cat >>"$t/inst/data/postgresql.conf" <<CONF
+
+# Added by midflight. No TCP, so that clones don't fight for a port, and
+# all files under $LIVE, so that clones don't share any.
+listen_addresses = ''
+unix_socket_directories = '$LIVE/run'
+dynamic_shared_memory_type = mmap
+CONF
+
+	# A mount namespace to have the files at $LIVE, an IPC namespace for the
+	# SysV segment of Postgres, and setsid so that nothing holds a terminal.
+	setsid unshare --mount --ipc sh -c "
+		mount --bind '$t/inst' '$LIVE' &&
+		exec setpriv --reuid '$MIDFLIGHT_USER' --regid '$MIDFLIGHT_USER' --init-groups \
+			sh '$LIVE/init.sh' ${sessions[*]} >'$LIVE/init.log' 2>&1 </dev/null" &
+	pid=$!
+	disown "$pid"
+	# Kills the whole process group that setsid made. A no-op after a good dump.
+	trap "kill -9 -- -$pid 2>/dev/null || true" EXIT
+
+	wait_ready "$t/inst/run" "$pid" || die "Postgres didn't start, see $t/inst/log"
+	[ -z "$seed" ] || sql "$t/inst/run" -f "$seed" || die "loading $seed failed"
+	for f in "$@"; do
+		tell "$t/inst" "$(basename "$f" .sql)" <"$f" >/dev/null
+	done
+	sql "$t/inst/run" -c checkpoint
+
+	# CRIU has to be in the mount namespace of the processes, otherwise it
+	# would try to save all the mounts as well. It kills the processes when
+	# done, so the data directory can't change behind the images any more.
+	nsenter -t "$pid" -m -- "$CRIU" dump -t "$pid" -D "$t/img" -o dump.log -v4 ||
+		die "criu dump failed, see $t/img/dump.log"
+	touch "$t/ready"
+	echo "template $name is ready"
+}
+
+cmd_clone() {
+	[ $# -eq 2 ] || usage
+	local t=$MIDFLIGHT_HOME/templates/$1 c=$MIDFLIGHT_HOME/clones/$2 wrapper
+	check_name "$1"
+	check_name "$2"
+	[ -e "$t/ready" ] || die "no template $1"
+	[ ! -e "$c" ] || die "clone $2 already exists"
+
+	mkdir -p "$MIDFLIGHT_HOME/clones"
+	cp -a --reflink=auto "$t/inst" "$c"
+
+	# The clone's files go to $LIVE in a new mount namespace. The process
+	# IDs from the images are free in a new PID namespace, where criu is
+	# the init and stays the parent of the restored processes.
+	setsid unshare --mount --pid --fork --mount-proc sh -c "
+		mount --bind '$c' '$LIVE' &&
+		exec '$CRIU' restore -D '$t/img' -W '$c' -o restore.log -v4" \
+		>"$c/criu.out" 2>&1 </dev/null &
+	wrapper=$!
+	disown "$wrapper"
+	echo "$wrapper" >"$c/wrapper.pid"
+
+	wait_ready "$c/run" "$wrapper" || die "restore failed, see $c/restore.log and $c/criu.out"
+	echo "$c/run"
+}
+
+cmd_tell() {
+	[ $# -ge 3 ] || usage
+	local c=$MIDFLIGHT_HOME/clones/$1 s=$2
+	check_name "$1"
+	check_name "$s"
+	[ -d "$c" ] || die "no clone $1"
+	shift 2
+	echo "$*" | tell "$c" "$s"
+}
+
+# Kill the init of the clone's PID namespace, the kernel kills the rest.
+stop_clone() {
+	local wrapper init i
+	wrapper=$(cat "$1/wrapper.pid" 2>/dev/null) || return 0
+	init=$(pgrep -P "$wrapper" || true)
+	[ -z "$init" ] || kill -9 $init 2>/dev/null || true
+	for i in $(seq 100); do
+		kill -0 "$wrapper" 2>/dev/null || return 0
+		sleep 0.02
+	done
+	die "clone in $1 doesn't stop"
+}
+
+cmd_drop() {
+	[ $# -eq 1 ] || usage
+	local c=$MIDFLIGHT_HOME/clones/$1
+	check_name "$1"
+	[ -d "$c" ] || die "no clone $1"
+	stop_clone "$c"
+	rm -rf "$c"
+}
+
+cmd_list() {
+	local d state
+	for d in "$MIDFLIGHT_HOME"/templates/*/; do
+		[ -e "$d/ready" ] && echo "template $(basename "$d")"
+	done
+	for d in "$MIDFLIGHT_HOME"/clones/*/; do
+		[ -d "$d" ] || continue
+		state=stopped
+		kill -0 "$(cat "$d/wrapper.pid" 2>/dev/null)" 2>/dev/null && state=running
+		echo "clone    $(basename "$d") $state ${d}run"
+	done
+}
+
+[ $# -ge 1 ] || usage
+cmd=$1
+shift
+case $cmd in
+template | clone | tell | drop | list) ;;
+*) usage ;;
+esac
+
+[ "$(id -u)" = 0 ] || die "needs root, CRIU can't checkpoint or restore without it"
+[ -x "$PGBIN/postgres" ] || die "can't find Postgres, set PGBIN to its bin directory"
+command -v "$CRIU" >/dev/null || die "can't find criu, set CRIU to its path"
+
+"cmd_$cmd" "$@"
