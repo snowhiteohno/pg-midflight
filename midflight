@@ -72,6 +72,31 @@ saved_pid() {
 	[ "$(proc_id "$pid" || true)" != "$pid $rest" ] || echo "$pid"
 }
 
+# Kill the tree of the template in $1 if it is still there. Postgres
+# processes call setsid(), so a process group doesn't cover them, but all of
+# them are in the IPC namespace of the tree.
+kill_template() {
+	local pid ns p found
+	pid=$(saved_pid "$1/root")
+	[ -n "$pid" ] || return 0
+	ns=$(readlink "/proc/$pid/ns/ipc") || return 0
+	if [ "$ns" = "$(readlink /proc/self/ns/ipc)" ]; then
+		# unshare didn't get to run yet, there is only this process.
+		kill -9 "$pid" 2>/dev/null || true
+		return 0
+	fi
+	while :; do
+		found=
+		for p in /proc/[0-9]*; do
+			[ "$(readlink "$p/ns/ipc" 2>/dev/null)" = "$ns" ] || continue
+			kill -9 "${p#/proc/}" 2>/dev/null || true
+			found=1
+		done
+		[ -n "$found" ] || return 0
+		sleep 0.02
+	done
+}
+
 # Wait for Postgres on socket directory $1, for as long as the process saved
 # in file $2 lives.
 wait_ready() {
@@ -130,7 +155,8 @@ cmd_template() {
 		sessions+=("$s")
 	done
 	[ ! -e "$t/ready" ] || die "template $name already exists"
-	# What a failed attempt left behind.
+	# What a failed or killed attempt left behind.
+	kill_template "$t"
 	rm -rf "$t"
 
 	# $t belongs to root. The database user gets inst/, and root doesn't
@@ -179,12 +205,11 @@ CONF
 		mount --bind '$t/inst' '$LIVE' &&
 		exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
 			setpriv --reuid '$MIDFLIGHT_USER' --regid '$MIDFLIGHT_USER' --init-groups \
-			sh '$LIVE/init.sh' ${sessions[*]}" >"$t/start.log" 2>&1 </dev/null &
+			sh '$LIVE/init.sh' ${sessions[*]}" >"$t/start.log" 2>&1 </dev/null 9>&- &
 	pid=$!
 	disown "$pid"
 	proc_id "$pid" >"$t/root" || die "can't start the template, see $t/start.log"
-	# Kills the whole process group that setsid made. A no-op after a good dump.
-	trap "kill -9 -- -$pid 2>/dev/null || true" EXIT
+	trap "[ -e '$t/ready' ] || kill_template '$t'" EXIT
 
 	wait_ready "$t/inst/run" "$t/root" || die "Postgres didn't start, see $t/start.log, and log and init.log in $t/inst"
 	[ -z "$seed" ] || sql "$t/inst/run" -f "$seed" || die "loading $seed failed"
@@ -208,7 +233,11 @@ cmd_clone() {
 	check_name "$1"
 	check_name "$2"
 	[ -e "$t/ready" ] || die "no template $1"
-	[ ! -e "$c" ] || die "clone $2 already exists"
+	[ ! -e "$c/ready" ] || die "clone $2 already exists"
+	# What a failed or killed attempt left behind.
+	stop_clone "$c"
+	rm -rf "$c"
+	trap "[ -e '$c/ready' ] || stop_clone '$c'" EXIT
 
 	# $c belongs to root and holds what the tool keeps about the clone. The
 	# files of Postgres are one level down, the database user can write there.
@@ -222,7 +251,7 @@ cmd_clone() {
 	setsid unshare --mount --pid --fork --kill-child --mount-proc sh -c "
 		mount --bind '$c/inst' '$LIVE' &&
 		exec '$CRIU' restore -D '$t/img' -W '$c' -o restore.log -v4" \
-		>"$c/criu.out" 2>&1 </dev/null &
+		>"$c/criu.out" 2>&1 </dev/null 9>&- &
 	wrapper=$!
 	disown "$wrapper"
 	# The child of unshare is the init of the namespace. Until it shows up,
@@ -235,6 +264,7 @@ cmd_clone() {
 	proc_id "$init" >"$c/init" || die "restore failed, see $c/restore.log and $c/criu.out"
 
 	wait_ready "$c/inst/run" "$c/init" || die "restore failed, see $c/restore.log and $c/criu.out"
+	touch "$c/ready"
 	echo "$c/inst/run"
 }
 
@@ -277,7 +307,8 @@ cmd_list() {
 	for d in "$MIDFLIGHT_HOME"/clones/*/; do
 		[ -d "$d" ] || continue
 		state=stopped
-		[ -z "$(saved_pid "$d/init")" ] || state=running
+		[ -e "$d/ready" ] || state=unfinished
+		[ ! -e "$d/ready" ] || [ -z "$(saved_pid "$d/init")" ] || state=running
 		echo "clone    $(basename "$d") $state ${d}inst/run"
 	done
 }
@@ -293,5 +324,17 @@ esac
 [ "$(id -u)" = 0 ] || die "needs root, CRIU can't checkpoint or restore without it"
 [ -x "$PGBIN/postgres" ] || die "can't find Postgres, set PGBIN to its bin directory"
 command -v "$CRIU" >/dev/null || die "can't find criu, set CRIU to its path"
+
+# Leave through the EXIT traps, they clean up.
+trap 'exit 130' INT TERM HUP
+
+# One change at a time. Whatever keeps running closes the lock on its own.
+case $cmd in
+template | clone | drop)
+	mkdir -p "$MIDFLIGHT_HOME"
+	exec 9>"$MIDFLIGHT_HOME/lock"
+	flock 9
+	;;
+esac
 
 "cmd_$cmd" "$@"
