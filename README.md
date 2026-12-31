@@ -299,5 +299,6 @@ make docker-test
 ```
 
 builds an image with Postgres and CRIU and runs the test in a privileged
-container. With both installed, `sudo make test` should work too, but I
-only ran it in the container.
+container. GitHub Actions does the same on every push. With both
+installed, `sudo make test` should work too, but I only ran it in the
+container.
