@@ -6,4 +6,7 @@ docker-test:
 	docker build -t midflight-test .
 	docker run --rm --privileged midflight-test
 
-.PHONY: test docker-test
+bench:
+	./bench.sh
+
+.PHONY: test docker-test bench
