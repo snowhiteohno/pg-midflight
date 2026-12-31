@@ -2,11 +2,11 @@
 # midflight: checkpoint a running Postgres with CRIU, open transactions and
 # all, and restore any number of copies of that moment.
 set -euo pipefail
+umask 022
 
 MIDFLIGHT_HOME=${MIDFLIGHT_HOME:-/var/lib/midflight}
-MIDFLIGHT_USER=${MIDFLIGHT_USER:-postgres}
 CRIU=${CRIU:-criu}
-PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)}
+PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1 || true)}
 
 # Every instance sees its own files at this path, see "How it works" in the README.
 LIVE=$MIDFLIGHT_HOME/live
@@ -31,6 +31,7 @@ Usage:
   midflight tell CLONE SESSION SQL  run SQL in a restored session, prints the output
         exit status 1: Postgres reported an error, 2: the session waits for a lock
   midflight drop NAME               stop a clone and delete it
+  midflight forget TEMPLATE         delete a template, its clones stay
   midflight list                    show templates and clones
 
 A new connection to a clone: psql -h \$(midflight clone TEMPLATE NAME) -U postgres
@@ -38,12 +39,21 @@ USAGE
 	exit 1
 }
 
+# Names and paths end up in shell commands, in SQL and in the path of a unix
+# socket, which has 107 bytes. So they are plain and short.
 check_name() {
-	[[ $1 =~ ^[A-Za-z0-9_-]+$ ]] || die "bad name '$1', use letters, digits, - and _"
+	local LC_ALL=C
+	[[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$ ]] ||
+		die "bad name '$1', use up to 32 letters, digits, - and _"
+}
+
+check_path() {
+	local LC_ALL=C
+	[[ $2 =~ ^/[A-Za-z0-9._/-]+$ ]] || die "$1 has to be an absolute path of letters, digits and . _ - /"
 }
 
 as_user() {
-	setpriv --reuid "$MIDFLIGHT_USER" --regid "$MIDFLIGHT_USER" --init-groups "$@"
+	setpriv --reuid postgres --regid postgres --init-groups "$@"
 }
 
 sql() {
@@ -217,7 +227,7 @@ for s in "\$@"; do
 done
 wait
 INIT
-	chown -R "$MIDFLIGHT_USER": "$t/inst"
+	chown -R postgres: "$t/inst"
 
 	as_user "$PGBIN/initdb" -D "$t/inst/data" -A trust >"$t/initdb.log" 2>&1 ||
 		die "initdb failed, see $t/initdb.log"
@@ -240,7 +250,7 @@ CONF
 	setsid unshare --mount --ipc sh -c "
 		mount --bind '$t/inst' '$LIVE' &&
 		exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-			setpriv --reuid '$MIDFLIGHT_USER' --regid '$MIDFLIGHT_USER' --init-groups \
+			setpriv --reuid postgres --regid postgres --init-groups \
 			sh '$LIVE/init.sh' ${sessions[*]}" >"$t/start.log" 2>&1 </dev/null 9>&- &
 	pid=$!
 	disown "$pid"
@@ -351,6 +361,15 @@ cmd_drop() {
 	rm -rf "$c"
 }
 
+cmd_forget() {
+	[ $# -eq 1 ] || usage
+	local t=$MIDFLIGHT_HOME/templates/$1
+	check_name "$1"
+	[ -d "$t" ] || die "no template $1"
+	kill_template "$t"
+	rm -rf "$t"
+}
+
 cmd_list() {
 	local d state
 	for d in "$MIDFLIGHT_HOME"/templates/*/; do
@@ -369,20 +388,25 @@ cmd_list() {
 cmd=$1
 shift
 case $cmd in
-template | clone | tell | drop | list) ;;
+template | clone | tell | drop | forget | list) ;;
 *) usage ;;
 esac
 
-[ "$(id -u)" = 0 ] || die "needs root, CRIU can't checkpoint or restore without it"
+[ "$(id -u)" = 0 ] || die "needs root to make namespaces, mount and switch users"
 [ -x "$PGBIN/postgres" ] || die "can't find Postgres, set PGBIN to its bin directory"
-command -v "$CRIU" >/dev/null || die "can't find criu, set CRIU to its path"
+CRIU=$(command -v "$CRIU") || die "can't find criu, set CRIU to its path"
+CRIU=$(realpath "$CRIU")
+check_path MIDFLIGHT_HOME "$MIDFLIGHT_HOME"
+check_path PGBIN "$PGBIN"
+check_path CRIU "$CRIU"
+[ ${#MIDFLIGHT_HOME} -le 40 ] || die "MIDFLIGHT_HOME is too long, the sockets are below it"
 
 # Leave through the EXIT traps, they clean up.
 trap 'exit 130' INT TERM HUP
 
 # One change at a time. Whatever keeps running closes the lock on its own.
 case $cmd in
-template | clone | drop)
+template | clone | drop | forget)
 	mkdir -p "$MIDFLIGHT_HOME"
 	exec 9>"$MIDFLIGHT_HOME/lock"
 	flock 9

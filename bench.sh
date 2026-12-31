@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 export MIDFLIGHT_HOME
 MIDFLIGHT_HOME=$(mktemp -d /var/tmp/midflight-bench.XXXXXX)
 chmod 755 "$MIDFLIGHT_HOME"
-PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)}
+PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1 || true)}
 P=$MIDFLIGHT_HOME/plain
 trap 'pkill -9 -f "$P" || true; ./midflight drop c 2>/dev/null || true; rm -rf "$MIDFLIGHT_HOME"' EXIT
 

@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 export MIDFLIGHT_HOME
 MIDFLIGHT_HOME=$(mktemp -d /var/tmp/midflight-test.XXXXXX)
 chmod 755 "$MIDFLIGHT_HOME"
-PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)}
+PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1 || true)}
 
 cleanup() {
 	./midflight drop a 2>/dev/null || true
