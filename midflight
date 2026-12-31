@@ -29,6 +29,7 @@ Usage:
         that stays connected, then checkpoint everything
   midflight clone TEMPLATE NAME     restore a copy of a template, prints its socket directory
   midflight tell CLONE SESSION SQL  run SQL in a restored session, prints the output
+        exit status 1: Postgres reported an error, 2: the session waits for a lock
   midflight drop NAME               stop a clone and delete it
   midflight list                    show templates and clones
 
@@ -106,42 +107,71 @@ wait_ready() {
 	done
 }
 
-# Send the SQL on stdin to a session of the instance in $1. Returns when the
-# session has run all of it, or when it is stuck behind a lock.
+# Run the SQL on stdin in session $2 of the template or clone in $1 and print
+# what the session printed. Returns 0 when all of it ran, 1 when Postgres
+# reported an error, 2 when the session now waits for a lock.
 tell() {
-	local dir=$1 name=$2 mark="midflight-done-$$-$RANDOM" seen state idle=0
-	local in=$dir/sessions/$name.in out=$dir/sessions/$name.out
+	[ -p "$1/inst/sessions/$2.in" ] || die "no session $2"
+	# One caller per session at a time.
+	(
+		flock 8
+		tell_locked "$1" "$2"
+	) 8>"$1/$2.lock"
+}
 
-	[ -p "$in" ] || die "no session $name"
-	seen=$(stat -c %s "$out")
-	# Opened by the database user, whose directory this is, and read-write,
-	# so that it doesn't block when nobody reads the FIFO.
-	{
+tell_locked() {
+	local dir=$1 name=$2 mark="midflight-done-$$-$RANDOM" sql seen errs size new state idle=0 rc=0
+	local in=$dir/inst/sessions/$name.in out=$dir/inst/sessions/$name.out err=$dir/inst/sessions/$name.err
+
+	# How much of the session's stdout and stderr has been shown already.
+	# What a statement prints after its call returned, because it had to
+	# wait for a lock, comes with the next call.
+	read -r seen errs <"$dir/$name.seen"
+
+	# The ";" ends a statement that came without one, psql would sit on it
+	# otherwise. All of it goes in with one write of at most PIPE_BUF bytes,
+	# so the session gets everything or, when its queue is full or psql is
+	# gone, nothing. The FIFO is in the database user's directory, so that
+	# user opens it.
+	sql=$(
 		cat
-		printf '\n\\echo %s\n' "$mark"
-	} | as_user sh -c 'exec cat 1<>"$1"' sh "$in"
+		printf '\n;\n\\echo %s' "$mark"
+	)
+	[ "$(printf '%s\n' "$sql" | wc -c)" -le 4096 ] || die "more than 4 kB of SQL in one go for session $name"
+	printf '%s\n' "$sql" |
+		as_user dd of="$in" bs=4096 iflag=fullblock oflag=nonblock conv=notrunc status=none 2>/dev/null ||
+		die "session $name doesn't take input, see $err"
 
-	while [ "$idle" -lt 250 ]; do
-		if tail -c "+$((seen + 1))" "$out" | grep -qx "$mark"; then
-			tail -c "+$((seen + 1))" "$out" | grep -vx "$mark" || true
-			return 0
-		fi
-		state=$(sql "$dir/run" -At -c "select case when wait_event_type = 'Lock' then 'lock' else state end
-			from pg_stat_activity where application_name = '$name'")
+	until grep -qx -- "$mark" < <(tail -c "+$((seen + 1))" "$out"); do
+		state=$(sql "$dir/inst/run" -At -c "select case when wait_event_type = 'Lock' then 'lock' else state end
+			from pg_stat_activity where application_name = '$name' and pid <> pg_backend_pid()
+			order by backend_start limit 1") || die "can't ask Postgres about session $name"
 		if [ "$state" = lock ]; then
 			echo "session $name is waiting for a lock" >&2
-			return 0
+			rc=2
+			break
 		fi
 		# A statement may run for as long as it likes, only idling counts.
 		[ "$state" = active ] || idle=$((idle + 1))
+		[ "$idle" -lt 250 ] || die "session $name doesn't answer, see $out and $err"
 		sleep 0.02
 	done
-	die "session $name doesn't answer, see $out"
+
+	size=$(stat -c %s "$out")
+	# The marker of a call that returned with the session waiting shows up late.
+	tail -c "+$((seen + 1))" "$out" | head -c "$((size - seen))" | grep -v '^midflight-done-' || true
+	new=$(tail -c "+$((errs + 1))" "$err")
+	echo "$size $((errs + $(printf '%s' "$new" | wc -c)))" >"$dir/$name.seen"
+	if [ -n "$new" ]; then
+		echo "$new" >&2
+		! grep -Eq '^(ERROR|FATAL|PANIC):' <<<"$new" || rc=1
+	fi
+	return "$rc"
 }
 
 cmd_template() {
 	[ $# -ge 1 ] || usage
-	local name=$1 seed=${2:-} t pid f s sessions=()
+	local name=$1 seed=${2:-} t pid f s rc sessions=()
 	shift
 	[ $# -eq 0 ] || shift
 	check_name "$name"
@@ -150,8 +180,9 @@ cmd_template() {
 		[ -r "$f" ] || die "can't read $f"
 	done
 	for f in "$@"; do
-		s=$(basename "$f" .sql)
+		s=$(basename -- "$f" .sql)
 		check_name "$s"
+		[[ " ${sessions[*]} " != *" $s "* ]] || die "two sessions are called $s"
 		sessions+=("$s")
 	done
 	[ ! -e "$t/ready" ] || die "template $name already exists"
@@ -166,6 +197,9 @@ cmd_template() {
 	mkdir -m 700 "$t/img"
 	for s in "${sessions[@]}"; do
 		mkfifo "$t/inst/sessions/$s.in"
+		# They exist before anybody asks how long they are.
+		touch "$t/inst/sessions/$s.out" "$t/inst/sessions/$s.err"
+		echo "0 0" >"$t/$s.seen"
 	done
 
 	# The root of the process tree that CRIU checkpoints: Postgres, and one
@@ -179,7 +213,7 @@ until $PGBIN/pg_isready -q -h $LIVE/run -U postgres; do
 	sleep 0.02
 done
 for s in "\$@"; do
-	PGAPPNAME=\$s $PGBIN/psql -X -q -At -h $LIVE/run -U postgres <>sessions/\$s.in >sessions/\$s.out 2>&1 &
+	PGAPPNAME=\$s $PGBIN/psql -X -q -At -h $LIVE/run -U postgres <>sessions/\$s.in >>sessions/\$s.out 2>>sessions/\$s.err &
 done
 wait
 INIT
@@ -214,7 +248,16 @@ CONF
 	wait_ready "$t/inst/run" "$t/root" || die "Postgres didn't start, see $t/start.log, and log and init.log in $t/inst"
 	[ -z "$seed" ] || sql "$t/inst/run" -f "$seed" || die "loading $seed failed"
 	for f in "$@"; do
-		tell "$t/inst" "$(basename "$f" .sql)" <"$f" >/dev/null
+		s=$(basename -- "$f" .sql)
+		# init.sh starts the sessions on its own time. A connected one
+		# has its FIFO open.
+		until [ "$(sql "$t/inst/run" -At -c "select count(*) from pg_stat_activity where application_name = '$s'")" = 1 ]; do
+			[ -n "$(saved_pid "$t/root")" ] || die "session $s didn't start, see $t/inst/sessions/$s.err"
+			sleep 0.02
+		done
+		rc=0
+		tell "$t" "$s" <"$f" >/dev/null || rc=$?
+		[ "$rc" != 1 ] || die "session $s failed"
 	done
 	sql "$t/inst/run" -c checkpoint
 
@@ -229,7 +272,7 @@ CONF
 
 cmd_clone() {
 	[ $# -eq 2 ] || usage
-	local t=$MIDFLIGHT_HOME/templates/$1 c=$MIDFLIGHT_HOME/clones/$2 wrapper init
+	local t=$MIDFLIGHT_HOME/templates/$1 c=$MIDFLIGHT_HOME/clones/$2 wrapper init f
 	check_name "$1"
 	check_name "$2"
 	[ -e "$t/ready" ] || die "no template $1"
@@ -243,6 +286,9 @@ cmd_clone() {
 	# files of Postgres are one level down, the database user can write there.
 	mkdir -p "$c"
 	cp -a --reflink=auto "$t/inst" "$c/inst"
+	for f in "$t"/*.seen; do
+		[ ! -e "$f" ] || cp "$f" "$c/"
+	done
 
 	# The clone's files go to $LIVE in a new mount namespace. The process
 	# IDs from the images are free in a new PID namespace, where criu is
@@ -275,7 +321,7 @@ cmd_tell() {
 	check_name "$s"
 	[ -d "$c" ] || die "no clone $1"
 	shift 2
-	echo "$*" | tell "$c/inst" "$s"
+	printf '%s\n' "$*" | tell "$c" "$s"
 }
 
 # Kill the init of the clone's PID namespace. The kernel kills everything
