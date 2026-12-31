@@ -31,7 +31,7 @@ is() {
 }
 
 # A new connection to clone $1.
-q() { "$PGBIN/psql" -X -At -h "$MIDFLIGHT_HOME/clones/$1/run" -U postgres -c "$2"; }
+q() { "$PGBIN/psql" -X -At -h "$MIDFLIGHT_HOME/clones/$1/inst/run" -U postgres -c "$2"; }
 name() { q "$1" 'select name from customers where id = 1'; }
 
 # bob gets the row a moment after alice lets go of it.
@@ -81,7 +81,7 @@ is "b: doesn't see a's changes" 500000 q b 'select count(*) from orders'
 # Only what was logged after the restore, the log starts as a copy of the template's.
 seen=$(wc -l <"$MIDFLIGHT_HOME/templates/shop/inst/log")
 for c in a b; do
-	if tail -n "+$((seen + 1))" "$MIDFLIGHT_HOME/clones/$c/log" | grep -E "PANIC|FATAL|ERROR"; then
+	if tail -n "+$((seen + 1))" "$MIDFLIGHT_HOME/clones/$c/inst/log" | grep -E "PANIC|FATAL|ERROR"; then
 		fail "Postgres in clone $c complained after restore"
 	fi
 done

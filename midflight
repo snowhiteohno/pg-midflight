@@ -46,15 +46,34 @@ sql() {
 	"$PGBIN/psql" -X -q -v ON_ERROR_STOP=1 -h "$dir" -U postgres "$@"
 }
 
-# Wait for Postgres on a socket directory, give up when the process $2 dies.
+# "PID START BOOT" names one process for good, a PID alone is reused sooner
+# or later. Fails for a process that is gone or a zombie.
+proc_id() {
+	local s
+	s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+	# Field 3 is the state and field 22 the start time, the command in
+	# field 2 can have spaces in it.
+	s=${s##*) }
+	set -- "$1" $s
+	[ "$2" != Z ] || return 1
+	echo "$1 ${21} $(cat /proc/sys/kernel/random/boot_id)"
+}
+
+# The PID saved in file $1, if that process is still the same one.
+saved_pid() {
+	local pid rest
+	[ -r "$1" ] || return 0
+	read -r pid rest <"$1" || return 0
+	[ "$(proc_id "$pid" || true)" != "$pid $rest" ] || echo "$pid"
+}
+
+# Wait for Postgres on socket directory $1, for as long as the process saved
+# in file $2 lives.
 wait_ready() {
-	local i
-	for i in $(seq 500); do
-		"$PGBIN/pg_isready" -q -h "$1" -U postgres && return 0
-		kill -0 "$2" 2>/dev/null || return 1
+	until "$PGBIN/pg_isready" -q -h "$1" -U postgres; do
+		[ -n "$(saved_pid "$2")" ] || return 1
 		sleep 0.02
 	done
-	return 1
 }
 
 # Send the SQL on stdin to a session of the instance in $1. Returns when the
@@ -148,10 +167,11 @@ CONF
 			sh '$LIVE/init.sh' ${sessions[*]} >'$LIVE/init.log' 2>&1 </dev/null" &
 	pid=$!
 	disown "$pid"
+	proc_id "$pid" >"$t/root" || die "can't start the template, see $t/inst/init.log"
 	# Kills the whole process group that setsid made. A no-op after a good dump.
 	trap "kill -9 -- -$pid 2>/dev/null || true" EXIT
 
-	wait_ready "$t/inst/run" "$pid" || die "Postgres didn't start, see $t/inst/log"
+	wait_ready "$t/inst/run" "$t/root" || die "Postgres didn't start, see log and init.log in $t/inst"
 	[ -z "$seed" ] || sql "$t/inst/run" -f "$seed" || die "loading $seed failed"
 	for f in "$@"; do
 		tell "$t/inst" "$(basename "$f" .sql)" <"$f" >/dev/null
@@ -169,28 +189,38 @@ CONF
 
 cmd_clone() {
 	[ $# -eq 2 ] || usage
-	local t=$MIDFLIGHT_HOME/templates/$1 c=$MIDFLIGHT_HOME/clones/$2 wrapper
+	local t=$MIDFLIGHT_HOME/templates/$1 c=$MIDFLIGHT_HOME/clones/$2 wrapper init
 	check_name "$1"
 	check_name "$2"
 	[ -e "$t/ready" ] || die "no template $1"
 	[ ! -e "$c" ] || die "clone $2 already exists"
 
-	mkdir -p "$MIDFLIGHT_HOME/clones"
-	cp -a --reflink=auto "$t/inst" "$c"
+	# $c belongs to root and holds what the tool keeps about the clone. The
+	# files of Postgres are one level down, the database user can write there.
+	mkdir -p "$c"
+	cp -a --reflink=auto "$t/inst" "$c/inst"
 
 	# The clone's files go to $LIVE in a new mount namespace. The process
 	# IDs from the images are free in a new PID namespace, where criu is
-	# the init and stays the parent of the restored processes.
-	setsid unshare --mount --pid --fork --mount-proc sh -c "
-		mount --bind '$c' '$LIVE' &&
+	# the init and stays the parent of the restored processes. If unshare
+	# gets killed, --kill-child takes the namespace down with it.
+	setsid unshare --mount --pid --fork --kill-child --mount-proc sh -c "
+		mount --bind '$c/inst' '$LIVE' &&
 		exec '$CRIU' restore -D '$t/img' -W '$c' -o restore.log -v4" \
 		>"$c/criu.out" 2>&1 </dev/null &
 	wrapper=$!
 	disown "$wrapper"
-	echo "$wrapper" >"$c/wrapper.pid"
+	# The child of unshare is the init of the namespace. Until it shows up,
+	# unshare stands in for it.
+	proc_id "$wrapper" >"$c/init" || die "restore failed, see $c/criu.out"
+	until init=$(pgrep -P "$wrapper"); do
+		[ -n "$(saved_pid "$c/init")" ] || die "restore failed, see $c/criu.out"
+		sleep 0.01
+	done
+	proc_id "$init" >"$c/init" || die "restore failed, see $c/restore.log and $c/criu.out"
 
-	wait_ready "$c/run" "$wrapper" || die "restore failed, see $c/restore.log and $c/criu.out"
-	echo "$c/run"
+	wait_ready "$c/inst/run" "$c/init" || die "restore failed, see $c/restore.log and $c/criu.out"
+	echo "$c/inst/run"
 }
 
 cmd_tell() {
@@ -200,20 +230,19 @@ cmd_tell() {
 	check_name "$s"
 	[ -d "$c" ] || die "no clone $1"
 	shift 2
-	echo "$*" | tell "$c" "$s"
+	echo "$*" | tell "$c/inst" "$s"
 }
 
-# Kill the init of the clone's PID namespace, the kernel kills the rest.
+# Kill the init of the clone's PID namespace. The kernel kills everything
+# else in the namespace before the init is gone.
 stop_clone() {
-	local wrapper init i
-	wrapper=$(cat "$1/wrapper.pid" 2>/dev/null) || return 0
-	init=$(pgrep -P "$wrapper" || true)
-	[ -z "$init" ] || kill -9 $init 2>/dev/null || true
-	for i in $(seq 100); do
-		kill -0 "$wrapper" 2>/dev/null || return 0
+	local pid
+	pid=$(saved_pid "$1/init")
+	[ -n "$pid" ] || return 0
+	kill -9 "$pid" 2>/dev/null || true
+	while [ -n "$(saved_pid "$1/init")" ]; do
 		sleep 0.02
 	done
-	die "clone in $1 doesn't stop"
 }
 
 cmd_drop() {
@@ -233,8 +262,8 @@ cmd_list() {
 	for d in "$MIDFLIGHT_HOME"/clones/*/; do
 		[ -d "$d" ] || continue
 		state=stopped
-		kill -0 "$(cat "$d/wrapper.pid" 2>/dev/null)" 2>/dev/null && state=running
-		echo "clone    $(basename "$d") $state ${d}run"
+		[ -z "$(saved_pid "$d/init")" ] || state=running
+		echo "clone    $(basename "$d") $state ${d}inst/run"
 	done
 }
 
