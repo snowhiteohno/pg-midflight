@@ -403,7 +403,11 @@ cmd_list() {
 		[ -d "$d" ] || continue
 		state=stopped
 		[ -e "$d/ready" ] || state=unfinished
-		[ ! -e "$d/ready" ] || [ -z "$(saved_pid "$d/init")" ] || state=running
+		if [ -e "$d/ready" ] && [ -n "$(saved_pid "$d/init")" ]; then
+			# The sessions keep the namespace alive when Postgres is gone.
+			state=broken
+			! "$PGBIN/pg_isready" -q -h "${d}inst/run" -U postgres || state=running
+		fi
 		echo "clone    $(basename "$d") $state ${d}inst/run"
 	done
 }
