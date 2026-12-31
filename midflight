@@ -251,7 +251,9 @@ wait
 INIT
 	chown -R postgres: "$t/inst"
 
-	as_user "$PGBIN/initdb" -D "$t/inst/data" -A trust >"$t/initdb.log" 2>&1 ||
+	# Not the locale of whoever runs the tool: tell looks for ERROR in what
+	# Postgres says, and a locale that's missing here stops initdb.
+	as_user env -i "$PGBIN/initdb" -D "$t/inst/data" -A trust --locale=C --encoding=UTF8 >"$t/initdb.log" 2>&1 ||
 		die "initdb failed, see $t/initdb.log"
 	as_user tee -a "$t/inst/data/postgresql.conf" >/dev/null <<CONF
 
