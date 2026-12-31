@@ -230,6 +230,8 @@ listen_addresses = ''
 unix_socket_directories = '$LIVE/run'
 unix_socket_permissions = 0700
 dynamic_shared_memory_type = mmap
+# Huge pages come from a pool that every clone would take its share of.
+huge_pages = off
 CONF
 
 	# A mount namespace to have the files at $LIVE, an IPC namespace for the
@@ -259,6 +261,10 @@ CONF
 		tell "$t" "$s" <"$f" >/dev/null || rc=$?
 		[ "$rc" != 1 ] || die "session $s failed"
 	done
+	# A tablespace is a symlink to a directory outside the instance. All
+	# clones would use the same files there and never notice.
+	[ "$(sql "$t/inst/run" -At -c "select count(*) from pg_tablespace where oid >= 16384")" = 0 ] ||
+		die "the seed made a tablespace, clones would share its files"
 	sql "$t/inst/run" -c checkpoint
 
 	# CRIU has to be in the mount namespace of the processes, otherwise it
