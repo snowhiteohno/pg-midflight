@@ -11,6 +11,11 @@ PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n
 # Every instance sees its own files at this path, see "How it works" in the README.
 LIVE=$MIDFLIGHT_HOME/live
 
+# Connection settings of whoever runs the tool are not meant for the instances.
+for v in "${!PG@}"; do
+	[ "$v" = PGBIN ] || unset "$v"
+done
+
 die() {
 	echo "midflight: $*" >&2
 	exit 1
@@ -84,11 +89,12 @@ tell() {
 
 	[ -p "$in" ] || die "no session $name"
 	seen=$(stat -c %s "$out")
-	# Read-write, so that this doesn't block when nobody reads the FIFO.
+	# Opened by the database user, whose directory this is, and read-write,
+	# so that it doesn't block when nobody reads the FIFO.
 	{
 		cat
 		printf '\n\\echo %s\n' "$mark"
-	} 1<>"$in"
+	} | as_user sh -c 'exec cat 1<>"$1"' sh "$in"
 
 	while [ "$idle" -lt 250 ]; do
 		if tail -c "+$((seen + 1))" "$out" | grep -qx "$mark"; then
@@ -127,7 +133,11 @@ cmd_template() {
 	# What a failed attempt left behind.
 	rm -rf "$t"
 
-	mkdir -p "$LIVE" "$t/inst/data" "$t/inst/run" "$t/inst/sessions" "$t/img"
+	# $t belongs to root. The database user gets inst/, and root doesn't
+	# write there once Postgres runs. The images have a copy of all memory
+	# in them, so they are for root only.
+	mkdir -p "$LIVE" "$t/inst/data" "$t/inst/run" "$t/inst/sessions"
+	mkdir -m 700 "$t/img"
 	for s in "${sessions[@]}"; do
 		mkfifo "$t/inst/sessions/$s.in"
 	done
@@ -135,7 +145,8 @@ cmd_template() {
 	# The root of the process tree that CRIU checkpoints: Postgres, and one
 	# psql per session that reads its SQL from a FIFO.
 	cat >"$t/inst/init.sh" <<INIT
-cd $LIVE
+cd $LIVE || exit 1
+exec >init.log 2>&1
 $PGBIN/postgres -D data >log 2>&1 &
 until $PGBIN/pg_isready -q -h $LIVE/run -U postgres; do
 	kill -0 \$! || exit 1
@@ -150,28 +161,32 @@ INIT
 
 	as_user "$PGBIN/initdb" -D "$t/inst/data" -A trust >"$t/initdb.log" 2>&1 ||
 		die "initdb failed, see $t/initdb.log"
-	cat >>"$t/inst/data/postgresql.conf" <<CONF
+	as_user tee -a "$t/inst/data/postgresql.conf" >/dev/null <<CONF
 
 # Added by midflight. No TCP, so that clones don't fight for a port, and
-# all files under $LIVE, so that clones don't share any.
+# all files under $LIVE, so that clones don't share any. Authentication is
+# trust, so the socket is for the database user and root only.
 listen_addresses = ''
 unix_socket_directories = '$LIVE/run'
+unix_socket_permissions = 0700
 dynamic_shared_memory_type = mmap
 CONF
 
 	# A mount namespace to have the files at $LIVE, an IPC namespace for the
 	# SysV segment of Postgres, and setsid so that nothing holds a terminal.
+	# The environment of the caller would end up in the images, so it stays out.
 	setsid unshare --mount --ipc sh -c "
 		mount --bind '$t/inst' '$LIVE' &&
-		exec setpriv --reuid '$MIDFLIGHT_USER' --regid '$MIDFLIGHT_USER' --init-groups \
-			sh '$LIVE/init.sh' ${sessions[*]} >'$LIVE/init.log' 2>&1 </dev/null" &
+		exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+			setpriv --reuid '$MIDFLIGHT_USER' --regid '$MIDFLIGHT_USER' --init-groups \
+			sh '$LIVE/init.sh' ${sessions[*]}" >"$t/start.log" 2>&1 </dev/null &
 	pid=$!
 	disown "$pid"
-	proc_id "$pid" >"$t/root" || die "can't start the template, see $t/inst/init.log"
+	proc_id "$pid" >"$t/root" || die "can't start the template, see $t/start.log"
 	# Kills the whole process group that setsid made. A no-op after a good dump.
 	trap "kill -9 -- -$pid 2>/dev/null || true" EXIT
 
-	wait_ready "$t/inst/run" "$t/root" || die "Postgres didn't start, see log and init.log in $t/inst"
+	wait_ready "$t/inst/run" "$t/root" || die "Postgres didn't start, see $t/start.log, and log and init.log in $t/inst"
 	[ -z "$seed" ] || sql "$t/inst/run" -f "$seed" || die "loading $seed failed"
 	for f in "$@"; do
 		tell "$t/inst" "$(basename "$f" .sql)" <"$f" >/dev/null
