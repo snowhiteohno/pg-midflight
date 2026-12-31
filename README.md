@@ -1,8 +1,7 @@
 # pg-midflight
 
-Checkpoint a running PostgreSQL with [CRIU](https://criu.org) in the middle
-of a transaction, then restore as many copies of that exact moment as you
-want.
+A small tool that uses [CRIU](https://criu.org) to checkpoint a PostgreSQL
+that has sessions in the middle of things, and to restore copies of it.
 
 ```
 # ./midflight template shop test/seed.sql test/alice.sql test/bob.sql
@@ -13,210 +12,251 @@ want.
 ```
 
 `alice.sql` opens a transaction, updates a row and stops there. `bob.sql`
-tries to update the same row and gets stuck behind her lock. The template
-is that moment, frozen. Clones `a` and `b` both start from it, and here the
-transaction is committed in one and rolled back in the other.
+wants the same row and gets stuck behind her lock. `template` checkpoints
+that. Clones `a` and `b` both start from it, and here alice commits in one
+and rolls back in the other.
 
-## The problem
+I wrote this to learn CRIU on something with real state. It's an exercise,
+not a product.
 
-A backup, a filesystem snapshot or `CREATE DATABASE ... TEMPLATE` keep what
-is on disk. Start Postgres on such a copy and it runs crash recovery: open
-transactions are rolled back and every session is gone, together with its
-locks, temp tables, cursors and prepared statements.
+## What it's good for, and what not
 
-Sometimes that lost part is what you need:
+If you copy a data directory and start Postgres on it, you get the data
+back but not the sessions. Some of that Postgres can do on its own: a
+prepared transaction (`PREPARE TRANSACTION`) is on disk and keeps its
+locks across a restart.
 
-- a concurrency bug that needs two sessions in a certain state, one waiting
-  for the other, and you want to try it again and again from that point
-- a long transaction (a migration, a bulk fix) that you want to commit in a
-  copy first and look at the result
+What only lives in the processes:
 
-None of this state can be rebuilt from the files. It lives in the memory
-of the server processes and of the clients connected to them, so the only
-way to copy it is to copy the processes. That is what CRIU does.
+- temp tables
+- cursors and where they are
+- session prepared statements
+- a session that's already waiting in a lock queue
 
-## What gets checkpointed
+A clone has all of these. The test checks each one.
 
-This is the template from the test, read back from the CRIU images:
+But be fair to the boring way: every state this tool can checkpoint was
+made by running a script, so you can also just run the script again.
+`./bench.sh` does both, ten times each, until alice and bob are back in
+place. Two rounds on my machine:
 
-- 11 processes in one tree: a shell as the root, the postmaster, its five
-  background processes, two `psql` clients and the two backends serving
-  them
-- the main shared memory of Postgres, a 143 MB shared anonymous mapping
-  that all server processes have mapped. CRIU saves it once, and only the
-  61 MB that were touched
-- a System V shared memory segment of 56 bytes that Postgres keeps as a
-  lock on its data directory
-- 5 unix sockets: the listening one and both ends of the two client
-  connections
-- 2 FIFOs the clients read their SQL from, 10 epoll and 8 signalfd
-  descriptors, 2 pipes and 120 open regular files
-- inside that memory: an uncommitted update, the row lock for it, a
-  session sleeping in the lock queue, a temp table, a prepared statement
-  and a cursor that has returned 5 rows so far
+| | time |
+|---|---|
+| `midflight clone` | 159 to 198 ms |
+| copy, start Postgres, run the two session files again | 139 to 203 ms |
 
-The images are 88 MB.
+A tie. CRIU would only win when the session state takes long to build,
+and I don't have such a case here.
+
+## What's in a checkpoint
+
+`./state.py` reads the images with pycriu. For the template above it
+prints this (the file counts move by one or two between runs):
+
+```
+11 processes
+145 entries in files.img, 71 of them open, in 101 fd slots
+  EVENTPOLL 10
+  FIFO      2
+  PIPE      2
+  REG       44
+  SIGNALFD  8
+  UNIXSK    5
+1 pipe(s)
+  unix socket, listening at /var/lib/midflight/live/run/.s.PGSQL.5432
+  unix socket, connected
+  unix socket, connected at /var/lib/midflight/live/run/.s.PGSQL.5432
+  unix socket, connected
+  unix socket, connected at /var/lib/midflight/live/run/.s.PGSQL.5432
+shared memory /dev/zero, 142.6 MiB
+  61.2 MiB of it saved in pagemap-shmem-327106.img
+System V segment, 56 bytes
+```
+
+The 11 processes are a shell, the postmaster, its five helpers, two `psql`
+and the two backends that serve them. The 5 sockets are the listening one
+and both ends of the two connections. The pipe has two ends, so it's there
+twice. The images are 88 MB, the data directory 199 MB.
 
 ## How it works
 
-**One path for every instance.** CRIU restores open files by path, and
-Postgres has its data directory, log and socket open. Two clones can't
-share those. So the files of an instance live in their own directory, and
-that directory is bind mounted at `$MIDFLIGHT_HOME/live` in a private mount
-namespace. Every process tree sees the same path and gets different files.
+**Same path, different files.** CRIU opens files again by their path, and
+two clones can't both have the same data directory. So each instance has
+its own directory, bind mounted at `$MIDFLIGHT_HOME/live` in its own mount
+namespace.
 
-**Template.** `midflight template` runs `initdb`, then starts a small
-shell script (`init.sh`) with `unshare --mount --ipc` and `setsid`. The
-script starts Postgres and one `psql` per session file. Each `psql` has a
-FIFO as its input, so it stays connected and can be given more SQL later.
-The seed is loaded, the session files are sent, and then the tree is
-dumped:
+**Template.** `initdb`, then a small script (`init.sh`) started with
+`setsid unshare --mount --ipc`. It starts Postgres and one `psql` per
+session file. Each `psql` reads from a FIFO, so it stays connected and can
+get more SQL later. Then the dump:
 
 ```
 nsenter -t $pid -m -- criu dump -t $pid -D img -o dump.log -v4
 ```
 
-- `nsenter -m` puts CRIU in the mount namespace of the tree. Then both are
-  in the same one and CRIU doesn't dump mounts at all.
-- The tree is in another IPC namespace than CRIU, so CRIU dumps that
-  namespace with the System V segment in it.
-- No `--shell-job`: because of `setsid` and the redirects, nothing in the
-  tree has a terminal.
-- No `--tcp-established`: Postgres only listens on a unix socket.
-- No `--ext-unix-sk`: both ends of every connection are inside the tree.
-  This is why the clients are children of `init.sh` and not started by the
-  tool from outside.
-- No `--leave-running`: CRIU kills the tree after the dump, so the data
-  directory can't change after the images were taken.
+- `nsenter -m`: CRIU is in the same mount namespace as the tree, so it
+  doesn't dump mounts.
+- The tree is in another IPC namespace than CRIU, so CRIU dumps that one,
+  with the System V segment in it.
+- No `--shell-job`. `setsid` and the redirects make sure nothing has a
+  terminal.
+- No `--tcp-established`. Postgres only listens on a unix socket.
+- No `--leave-running`. CRIU kills the tree, so the files can't change
+  after the dump.
+- The `psql` clients are inside the tree. CRIU can't dump one end of a
+  stream connection. With a `psql` from outside connected, the dump fails:
 
-**Clone.** `midflight clone` copies the instance directory
-(`cp -a --reflink=auto`) and restores into it:
+  ```
+  Error (criu/sk-unix.c:893): unix: External socket is used. Consider using --ext-unix-sk option.
+  ```
+
+  and with that option, which is for datagram sockets:
+
+  ```
+  Error (criu/sk-unix.c:900): unix: Can't dump half of stream unix connection.
+  ```
+
+**Clone.** Copy the instance directory, then:
 
 ```
-unshare --mount --pid --fork --mount-proc sh -c \
-	"mount --bind $clone $MIDFLIGHT_HOME/live && exec criu restore -D img -W $clone -o restore.log -v4"
+unshare --mount --pid --fork --kill-child --mount-proc sh -c \
+	"mount --bind $clone/inst $MIDFLIGHT_HOME/live && exec criu restore -D img -W $clone -o restore.log -v4"
 ```
 
-- The new PID namespace is there because every clone wants the same
-  process IDs.
-- CRIU is not detached (`-d`). It is the init of the PID namespace and
-  stays the parent of the restored tree, so killing it stops the clone and
-  the kernel cleans up everything in it.
-- `-W` keeps the restore log with the clone.
+- New PID namespace, because every clone wants the same PIDs.
+- No `-d`. CRIU stays as the init of the PID namespace, so killing it
+  takes the whole clone down.
+- `unshare` makes two namespaces and CRIU makes two more from the images:
+  IPC and time. That's why the System V segment can have the same key in
+  every clone.
+- The mount namespace is private because util-linux `unshare` makes it so
+  by default.
 
-**Tell.** `midflight tell CLONE SESSION SQL` writes the SQL into the FIFO
-of that session, followed by an `\echo` of a marker, and waits until the
-marker shows up in the session's output. If the session ends up waiting
-for a lock instead, it says so and returns.
+CRIU ships `scripts/criu-ns`, which does the same PID and mount namespace
+setup for a restore. I didn't use it because the bind mount has to happen
+in between.
+
+**Tell.** Writes the SQL into the session's FIFO with an `\echo` of a
+marker behind it and waits for the marker. Exit status 1 means Postgres
+reported an error, 2 means the session now waits for a lock.
 
 ## Failures on the way
 
-The first version was a seeded Postgres without sessions. Getting even
-that through dump and restore took five tries. The log lines are the ones
-I got, with the paths and PIDs of that run.
+The first version was just a seeded Postgres with no sessions, and it took
+five tries to get through dump and restore. I hit these on a development
+build of CRIU. The lines below are from doing each one again on CRIU
+4.3.1, by taking the fix out.
 
 **1. Dump: `can't dump unprivileged task whose /proc doesn't belong to it`**
 
 ```
-pie: 1: Error (criu/pie/parasite.c:675): can't dump unprivileged task whose /proc doesn't belong to it
-Error (criu/cr-dump.c:1494): Can't get proc fd (pid: 3490)
+pie: 1: Error (criu/pie/parasite.c:655): can't dump unprivileged task whose /proc doesn't belong to it
+pie: 1: Error (criu/pie/parasite.c:671): Can't get /proc fd
 ```
 
 I had started Postgres with `unshare --pid --fork` and no `--mount-proc`.
-The `pie:` prefix says the message comes from the parasite code that CRIU
-runs inside the task. `get_proc_fd()` in `criu/pie/parasite.c` reads
-`/proc/self` and compares it with `getpid()`. In a new PID namespace with
-the old `/proc` they differ (the `1` after `pie:` is the PID the task has
-in its namespace), so the parasite tries to mount a fresh `/proc`, and as
-the `postgres` user it gets `EPERM`. I dropped the PID
-namespace on the dump side. The tree is dumped with its host PIDs and the
-PID namespace is made at restore, where it is needed anyway (see 5).
+`pie:` means the message is from the parasite code running inside the
+task, and `1` is its PID in there. `get_proc_fd()` compares `/proc/self`
+with `getpid()`. With the old `/proc` they don't match, so it tries to
+mount a new one, and as the `postgres` user that's `EPERM`. I dropped the
+PID namespace for the dump. It's made at restore, where I need it anyway
+(see 5).
 
-**2. Restore: `Can't open file var/lib/pgsnap/live/log on restore`**
+**2. Restore: `Can't open file ... on restore`**
 
 ```
-4023: Error (criu/files-reg.c:2376): Can't open file var/lib/pgsnap/live/log on restore: No such file or directory
-4023: Error (criu/files.c:1245): Unable to open fd=1 id=0x2e
+197: Error (criu/files-reg.c:2354): Can't open file var/tmp/cap/live/log on restore: No such file or directory
+197: Error (criu/files.c:1235): Unable to open fd=1 id=0x34
 ```
 
-`fd=1` of task 4023, the postmaster, is its stdout, which I had sent to a
-log file next to the data directory. I was only copying the data directory
-for a clone. Now everything the tree has open is in one instance directory
-and the clone is a copy of all of it.
+`fd=1` of the postmaster is its log file. I was copying only the data
+directory for a clone, and the log was next to it. Now everything the
+tree has open is in one directory and the clone copies all of it.
 
 **3. Dump: `doesn't live in IPC ns`**
 
 ```
-Error (criu/cr-dump.c:484): Task 5887 with SysVIPC shmem map @744b2d4a7000 doesn't live in IPC ns
+Error (criu/cr-dump.c:480): Task 367 with SysVIPC shmem map @7760b99f3000 doesn't live in IPC ns
 ```
 
-I didn't expect System V IPC here, since Postgres moved its shared memory
-to `mmap()` long ago. But it still creates one tiny segment and keeps it
-attached. `check_sysvipc_map_dump()` only lets such a mapping through when
-the IPC namespace is dumped too, since CRIU saves System V segments as
-part of their namespace. Hence `unshare --ipc`. The segment shows up in
-`ipcns-shm-*.img` with a size of 56 bytes.
+I didn't expect System V here, Postgres moved its shared memory to
+`mmap()` long ago. But it still keeps one tiny segment attached.
+`check_sysvipc_map_dump()` wants the IPC namespace dumped too, because
+that's where CRIU saves such segments. So `unshare --ipc`.
 
 **4. Dump: `doesn't have a proper root mount`**
 
 ```
-Error (criu/mount.c:753): mnt: 5302:./etc/resolv.conf doesn't have a proper root mount
+Error (criu/mount.c:775): mnt: 5417:./etc/resolv.conf doesn't have a proper root mount
 ```
 
-This is what happens without `nsenter -m`. CRIU sees that the tree is in
-another mount namespace than itself and starts dumping all mounts in it.
-I work in a Docker container, and there it trips over the bind mounts
-Docker makes for files like `/etc/resolv.conf`. The mounts of the tree are nothing I want
-in the images, the tool sets them up itself. With CRIU inside the same
-mount namespace there is no mount dump.
+Without `nsenter -m`, CRIU sees the tree in another mount namespace and
+tries to dump all its mounts. I work in a Docker container, and it trips
+over the bind mount Docker makes for `/etc/resolv.conf`. I don't want
+mounts in the images at all, the tool sets them up itself, so CRIU goes
+into the namespace.
 
-**5. Second restore: `Can't fork for 6356: File exists`**
+**5. Second restore: `Can't fork for 599: File exists`**
 
 ```
-Error (criu/cr-restore.c:1281): Can't fork for 6356: File exists
+Error (criu/cr-restore.c:1245): Can't fork for 599: File exists
 ```
 
-The first clone restored fine without a PID namespace. The second one
-wants the same PIDs and they are taken by the first. Every clone now gets
-its own PID namespace.
+The first clone restored fine without a PID namespace. The second wants
+the same PIDs. So every clone gets its own PID namespace.
 
-**6. And one that no log showed.** With everything passing I compared
-`/proc/<pid>/maps` of the two restored postmasters and both had the same
-`/dev/shm/PostgreSQL.<n>` mapped, same inode. That is the dynamic shared
-memory segment of Postgres, a POSIX one by default, and `/dev/shm` is a
-filesystem, so neither the IPC namespace nor the copy of the data
-directory separates it. Two clones were sharing memory. Setting
-`dynamic_shared_memory_type = mmap` moves the segment into the data
-directory, and the same check now shows a different inode per clone.
+**6. No error at all.** Everything passed, and then I compared
+`/proc/<pid>/maps` of the two restored postmasters:
 
-## Is it faster than copying the data directory?
+```
+clone a: 701752cb7000-701752cbe000 rw-s 00000000 00:88 44   /dev/shm/PostgreSQL.4199326476
+clone b: 701752cb7000-701752cbe000 rw-s 00000000 00:88 44   /dev/shm/PostgreSQL.4199326476
+```
 
-No, and it isn't the point. `./bench.sh` compares a clone with the plain
-way, which is copying a cleanly stopped data directory and starting
-Postgres on it. With the 199 MB data directory from the test, ten runs
-each:
+Same file, same inode. Two clones were sharing memory. That's the dynamic
+shared memory of Postgres, a POSIX segment by default. For CRIU it's a
+mapping of a file, and the file is opened again by path. `/dev/shm` is the
+same for everyone. The IPC namespace doesn't help, it only covers System V
+objects and POSIX message queues. With `dynamic_shared_memory_type = mmap`
+the segment is a file in the data directory, and each clone has its own:
 
-| | until the server answers |
-|---|---|
-| `midflight clone` (copy + CRIU restore) | 157 to 176 ms |
-| copy + `postgres` start | 144 to 171 ms |
+```
+clone a: ... 00:61 4101161   /var/tmp/cap/live/data/pg_dynshmem/mmap.3930350510
+clone b: ... 00:61 4102174   /var/tmp/cap/live/data/pg_dynshmem/mmap.3930350510
+```
 
-Most of both is the copy. Postgres starts fast, so if all you need is the
-data, use the plain way. CRIU is for the state the plain way loses.
+The test checks this now.
+
+Postgres doesn't use POSIX message queues, so I didn't run into the third
+kind of IPC here. CRIU can't checkpoint those yet
+([#2285](https://github.com/checkpoint-restore/criu/issues/2285)).
 
 ## Limits
 
-- Needs root and runs on one machine. The images refer to the Postgres
-  binary and libraries by path, so a template doesn't survive a package
-  upgrade.
-- A clone copies the whole data directory. On a filesystem without
-  reflinks this grows with the database.
-- The template is gone after the dump. Clones are the only way back to it.
-- Sessions are `psql` processes fed through FIFOs. A real application
-  can't be captured this way unless it runs inside the tree.
-- Authentication is `trust` on a unix socket. This is a tool for test
-  machines.
-- Tested on x86_64 with Ubuntu 24.04, PostgreSQL 16 and CRIU 4.3.1.
+- Needs root, for the namespaces, the mounts and switching users.
+- It can only checkpoint a Postgres it started itself, with sessions that
+  are `psql` reading a FIFO. A real application would have to run inside
+  the tree.
+- A session can only be checkpointed when it's idle or waiting for a lock.
+- The moment doesn't stay fresh. Postgres keeps timeouts as wall clock
+  times, so a session with `lock_timeout` set gets cancelled right after a
+  late restore. `now()` in an open transaction is still the old time.
+- Clones are the same in more ways than you may want: same system
+  identifier, same PIDs, same random state in the restored sessions.
+- Don't point `pg_ctl` or a second `postgres` at a clone's directory from
+  outside. They can't see the running one and will damage it.
+- The images name the Postgres binary and libraries by path, so a
+  template doesn't survive a package upgrade. I haven't tried a reboot.
+- A clone copies the whole data directory. Tablespaces are refused,
+  they'd be shared.
+- Kill the tool with SIGKILL during `template` and the instance keeps
+  running until the next `template` for that name.
+- One `tell` takes up to 4 kB of SQL. An open quote in it hangs the
+  session for good.
+- The socket is for root and the `postgres` user only, since
+  authentication is `trust`.
+- Tested only in a privileged Docker container: Ubuntu 24.04, PostgreSQL
+  16, CRIU 4.3.1, kernel 7.0, x86_64.
 
 ## Running the test
 
@@ -225,11 +265,5 @@ make docker-test
 ```
 
 builds an image with Postgres and CRIU and runs the test in a privileged
-container. If you have both installed, `sudo make test` runs it directly.
-Set `CRIU` or `PGBIN` if they are somewhere unusual.
-
-The test builds the template from the example above, restores two clones
-and checks that both have the open transaction, the waiting session, the
-temp table, the prepared statement and the cursor position. Then it
-commits in one clone, rolls back in the other, and checks that the waiting
-session went on in both and that the two ended up with different data.
+container. With both installed, `sudo make test` should work too, but I
+only ran it in the container.

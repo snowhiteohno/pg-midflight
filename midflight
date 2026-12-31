@@ -8,7 +8,7 @@ MIDFLIGHT_HOME=${MIDFLIGHT_HOME:-/var/lib/midflight}
 CRIU=${CRIU:-criu}
 PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1 || true)}
 
-# Every instance sees its own files at this path, see "How it works" in the README.
+# Every instance sees its own files at this path.
 LIVE=$MIDFLIGHT_HOME/live
 
 # Connection settings of whoever runs the tool are not meant for the instances.
