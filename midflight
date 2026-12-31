@@ -204,6 +204,8 @@ cmd_template() {
 	# write there once Postgres runs. The images have a copy of all memory
 	# in them, so they are for root only.
 	mkdir -p "$LIVE" "$t/inst/data" "$t/inst/run" "$t/inst/sessions"
+	# What the sessions print is in there.
+	chmod 700 "$t/inst"
 	mkdir -m 700 "$t/img"
 	for s in "${sessions[@]}"; do
 		mkfifo "$t/inst/sessions/$s.in"
