@@ -13,6 +13,8 @@ PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n
 cleanup() {
 	./midflight drop a 2>/dev/null || true
 	./midflight drop b 2>/dev/null || true
+	./midflight forget shop 2>/dev/null || true
+	./midflight forget broken 2>/dev/null || true
 	rm -rf "$MIDFLIGHT_HOME"
 }
 trap cleanup EXIT
@@ -22,12 +24,20 @@ fail() {
 	exit 1
 }
 
-# is WHAT EXPECTED COMMAND...: the command has to print EXPECTED.
+# is WHAT EXPECTED COMMAND...: the command has to work and print EXPECTED.
 is() {
 	local what=$1 want=$2 got
 	shift 2
-	got=$("$@" 2>&1) || true
+	got=$("$@" 2>&1) || fail "$what: failed with '$got'"
 	[ "$got" = "$want" ] || fail "$what: expected '$want', got '$got'"
+}
+
+# status WHAT EXPECTED COMMAND...: the command has to exit with EXPECTED.
+status() {
+	local what=$1 want=$2 got=0
+	shift 2
+	"$@" >/dev/null 2>&1 || got=$?
+	[ "$got" = "$want" ] || fail "$what: expected exit status $want, got $got"
 }
 
 # A new connection to clone $1.
@@ -44,6 +54,22 @@ wait_name() {
 	fail "clone $1: customer 1 is '$(name "$1")', expected '$2'"
 }
 
+listed() { ./midflight list | grep "$1"; }
+
+# The init of clone $1's PID namespace, and all processes in the namespace.
+init_of() { cut -d' ' -f1 "$MIDFLIGHT_HOME/clones/$1/init"; }
+pids_of() { pgrep --ns "$(init_of "$1")" --nslist pid; }
+
+# Device, inode and path of every file that a process of clone $1 has mapped
+# shared. A SysV segment has the same ones in every IPC namespace, so those
+# are left to the namespace check.
+shared_files() {
+	local p
+	for p in $(pids_of "$1"); do
+		awk '$2 ~ /s/ && $5 != 0 && $6 !~ /^\/SYSV/ { print $4, $5, $6 }' "/proc/$p/maps" 2>/dev/null || true
+	done | sort -u
+}
+
 ./midflight template shop test/seed.sql test/alice.sql test/bob.sql
 ./midflight clone shop a >/dev/null
 ./midflight clone shop b >/dev/null
@@ -56,38 +82,65 @@ for c in a b; do
 	is "$c: bob waits for a lock" Lock \
 		q "$c" "select wait_event_type from pg_stat_activity where application_name = 'bob'"
 	is "$c: one lock is not granted" 1 q "$c" 'select count(*) from pg_locks where not granted'
+
+	# What lived only in alice's backend is still there.
+	is "$c: temp table" 42 ./midflight tell "$c" alice 'select count(*) from scratch;'
+	is "$c: prepared statement" 391 ./midflight tell "$c" alice 'execute cheap(1);'
+	is "$c: cursor goes on after row 5" 6 ./midflight tell "$c" alice 'fetch 1 from cur;'
+	status "$c: tell says that bob is waiting" 2 ./midflight tell "$c" bob "select 'bob is back';"
 done
 
 # A restored server never went through startup: both clones report the start
 # time of the template's postmaster.
 is "one postmaster, two copies" "$(q a 'select pg_postmaster_start_time()')" q b 'select pg_postmaster_start_time()'
 
-# What lived only in alice's backend is still there.
-is "a: temp table" 42 ./midflight tell a alice 'select count(*) from scratch;'
-is "a: prepared statement" 391 ./midflight tell a alice 'execute cheap(1);'
-is "a: cursor goes on after row 5" 6 ./midflight tell a alice 'fetch 1 from cur;'
-is "b: cursor is at the same place" 6 ./midflight tell b alice 'fetch 1 from cur;'
+# The clones share no memory. With the default dynamic_shared_memory_type
+# they both map the same file in /dev/shm, see the README.
+[ -n "$(shared_files a)" ] || fail "found no shared mappings in clone a, the check below is blind"
+both=$(comm -12 <(shared_files a) <(shared_files b))
+[ -z "$both" ] || fail "both clones have mapped: $both"
+[ "$(readlink "/proc/$(pids_of a | tail -n 1)/ns/ipc")" != "$(readlink "/proc/$(pids_of b | tail -n 1)/ns/ipc")" ] ||
+	fail "the clones are in one IPC namespace"
 
-# The same moment, two endings.
-./midflight tell a alice 'commit;'
+# The same moment, two endings. A statement without its semicolon runs too.
+./midflight tell a alice 'commit'
 ./midflight tell b alice 'rollback;'
 wait_name a 'renamed + bob'
 wait_name b 'customer 1 + bob'
+is "a: what bob printed while he waited comes with his next call" "bob is back" ./midflight tell a bob ''
 
 q a 'delete from orders where id > 10' >/dev/null
 is "a: can write" 10 q a 'select count(*) from orders'
 is "b: doesn't see a's changes" 500000 q b 'select count(*) from orders'
 
+status "an SQL error" 1 ./midflight tell a alice 'select nope;'
+status "a session that doesn't exist" 1 ./midflight tell a carol 'select 1;'
+echo 'select nope;' >"$MIDFLIGHT_HOME/broken.sql"
+status "a template whose session fails" 1 ./midflight template broken "" "$MIDFLIGHT_HOME/broken.sql"
+is "the failed template is not listed" "template shop" listed '^template'
+
 # Only what was logged after the restore, the log starts as a copy of the template's.
 seen=$(wc -l <"$MIDFLIGHT_HOME/templates/shop/inst/log")
 for c in a b; do
-	if tail -n "+$((seen + 1))" "$MIDFLIGHT_HOME/clones/$c/inst/log" | grep -E "PANIC|FATAL|ERROR"; then
+	log=$MIDFLIGHT_HOME/clones/$c/inst/log
+	[ -r "$log" ] || fail "clone $c has no log"
+	# The two errors asked for above.
+	if tail -n "+$((seen + 1))" "$log" | grep -E "PANIC|FATAL|ERROR" | grep -v 'column "nope"'; then
 		fail "Postgres in clone $c complained after restore"
 	fi
 done
 
+# A clone doesn't outlive the unshare that holds its namespaces. Once it is
+# dead it is not listed as running, and drop still removes it.
+kill -9 "$(ps -o ppid= -p "$(init_of b)" | tr -d ' ')"
+sleep 0.3
+is "b is listed as stopped" "clone    b stopped $MIDFLIGHT_HOME/clones/b/inst/run" listed '^clone *b '
 ./midflight drop a
 ./midflight drop b
-! pgrep -f "$MIDFLIGHT_HOME/live" >/dev/null || fail "processes are left behind"
+./midflight forget shop
+
+for p in /proc/[0-9]*; do
+	[[ $(readlink "$p/cwd" 2>/dev/null) != "$MIDFLIGHT_HOME"/* ]] || fail "process ${p#/proc/} is left behind"
+done
 
 echo PASS
