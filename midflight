@@ -130,7 +130,8 @@ tell() {
 }
 
 tell_locked() {
-	local dir=$1 name=$2 mark="midflight-done-$$-$RANDOM" sql seen errs size new state idle=0 rc=0
+	local dir=$1 name=$2 mark="midflight-done-$$-$RANDOM" start="midflight-start-$$-$RANDOM"
+	local sql seen errs size esize new late state idle=0 rc=0
 	local in=$dir/inst/sessions/$name.in out=$dir/inst/sessions/$name.out err=$dir/inst/sessions/$name.err
 
 	# How much of the session's stdout and stderr has been shown already.
@@ -142,8 +143,10 @@ tell_locked() {
 	# otherwise. All of it goes in with one write of at most PIPE_BUF bytes,
 	# so the session gets everything or, when its queue is full or psql is
 	# gone, nothing. The FIFO is in the database user's directory, so that
-	# user opens it.
+	# user opens it. The \warn line goes to the session's stderr: errors
+	# before it are from statements of earlier calls.
 	sql=$(
+		printf '\\warn %s\n' "$start"
 		cat
 		printf '\n;\n\\echo %s' "$mark"
 	)
@@ -170,8 +173,25 @@ tell_locked() {
 	size=$(stat -c %s "$out")
 	# The marker of a call that returned with the session waiting shows up late.
 	tail -c "+$((seen + 1))" "$out" | head -c "$((size - seen))" | grep -v '^midflight-done-' || true
-	new=$(tail -c "+$((errs + 1))" "$err")
-	echo "$size $((errs + $(printf '%s' "$new" | wc -c)))" >"$dir/$name.seen"
+	esize=$(stat -c %s "$err")
+	new=$(tail -c "+$((errs + 1))" "$err" | head -c "$((esize - errs))")
+	echo "$size $esize" >"$dir/$name.seen"
+	if grep -qx -- "$start" <<<"$new"; then
+		late=$(sed "/^$start\$/,\$d" <<<"$new")
+		new=$(sed "0,/^$start\$/d" <<<"$new")
+	elif [ "$rc" = 2 ]; then
+		# The session didn't get to this call's input yet.
+		late=$new
+		new=
+	else
+		late=
+	fi
+	# A late statement fails for its own reasons, not for this call's.
+	late=$(grep -v '^midflight-start-' <<<"$late" || true)
+	if [ -n "$late" ]; then
+		echo "session $name, from an earlier statement:" >&2
+		echo "$late" >&2
+	fi
 	if [ -n "$new" ]; then
 		echo "$new" >&2
 		! grep -Eq '^(ERROR|FATAL|PANIC):' <<<"$new" || rc=1
