@@ -232,9 +232,34 @@ clone b: ... 00:61 4102174   /var/tmp/cap/live/data/pg_dynshmem/mmap.3930350510
 
 The test checks this now.
 
-Postgres doesn't use POSIX message queues, so I didn't run into the third
-kind of IPC here. CRIU can't checkpoint those yet
+## Message queues
+
+Postgres doesn't use POSIX message queues, so this project never ran into
+them. They're what I want to work on in CRIU, which can't checkpoint
+them yet
 ([#2285](https://github.com/checkpoint-restore/criu/issues/2285)).
+`test/mqprobe.py` opens a queue and waits. `criu dump` on it says:
+
+```
+Error (criu/files-reg.c:1790): Can't lookup mount=6528 for fd=3 path=/midflight-probe
+```
+
+CRIU takes the descriptor for a regular file and then can't find where
+that file lives. Nothing in the line says "message queue".
+
+What I take from this project to that one:
+
+- Failures 1 to 5 each pointed at the thing that was wrong. This line
+  points at a descriptor and a path, and you have to know that the path
+  is the name of a queue.
+- Failure 6 was a named kernel object that two clones shared without
+  anyone noticing. A queue is a named kernel object too. It lives in the
+  IPC namespace, so each clone would get its own, but only if the queue
+  is made again there, with its messages in order, before the processes
+  that hold it are restored.
+- Everything in this checkpoint could be read from outside: memory, files,
+  sockets. The messages in a queue can't, reading one takes it out. So
+  that project starts in the kernel, with a way to look without taking.
 
 ## Limits
 
