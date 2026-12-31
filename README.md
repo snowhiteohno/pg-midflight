@@ -37,16 +37,21 @@ A clone has all of these. The test checks each one.
 
 But be fair to the boring way: every state this tool can checkpoint was
 made by running a script, so you can also just run the script again.
-`./bench.sh` does both, ten times each, until alice and bob are back in
-place. Two rounds on my machine:
+`./bench.sh` does both, ten times each, for two templates. `shop` is the
+one from above. `heavy` is an empty database and one session that has a
+temp table of 1.5 million rows with an index on it. Two rounds on my
+machine:
 
-| | time |
-|---|---|
-| `midflight clone` | 159 to 198 ms |
-| copy, start Postgres, run the two session files again | 139 to 203 ms |
+| template | `midflight clone` | copy, start Postgres, run the session files again |
+|---|---|---|
+| shop | 180 to 236 ms | 162 to 224 ms |
+| heavy | 162 to 692 ms | 2276 to 2728 ms |
 
-A tie. CRIU would only win when the session state takes long to build,
-and I don't have such a case here.
+For shop it's a tie, alice and bob are quick to put back. For heavy the
+clone is about ten times faster, even with its two slow runs (341 and
+692 ms, the rest stayed under 260). Nobody has to fill the table and
+build the index again. A clone costs what there is to copy, not what it
+took to get there.
 
 ## What's in a checkpoint
 
