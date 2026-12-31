@@ -143,7 +143,9 @@ in between.
 
 **Tell.** Writes the SQL into the session's FIFO with an `\echo` of a
 marker behind it and waits for the marker. Exit status 1 means Postgres
-reported an error, 2 means the session now waits for a lock.
+reported an error, 2 means the session now waits for a lock. A statement
+that fails after its call returned shows up with the next call, marked as
+from an earlier statement, and doesn't change that call's status.
 
 ## Failures on the way
 
@@ -283,8 +285,10 @@ What I take from this project to that one:
   running until the next `template` for that name.
 - One `tell` takes up to 4 kB of SQL. An open quote in it hangs the
   session for good.
-- The socket is for root and the `postgres` user only, since
-  authentication is `trust`.
+- The socket and the session files are for root and the `postgres` user
+  only, since authentication is `trust`.
+- `tell` needs psql 13 or newer. It uses `\warn` to tell its own errors
+  from late ones of an earlier statement.
 - Tested only in a privileged Docker container: Ubuntu 24.04, PostgreSQL
   16, CRIU 4.3.1, kernel 7.0, x86_64.
 
