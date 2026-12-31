@@ -15,6 +15,7 @@ cleanup() {
 	./midflight drop b 2>/dev/null || true
 	./midflight forget shop 2>/dev/null || true
 	./midflight forget broken 2>/dev/null || true
+	./midflight forget odd 2>/dev/null || true
 	rm -rf "$MIDFLIGHT_HOME"
 }
 trap cleanup EXIT
@@ -70,12 +71,15 @@ shared_files() {
 	done | sort -u
 }
 
-./midflight template shop test/seed.sql test/alice.sql test/bob.sql
+# The locale of the caller is not the template's business, not even one
+# that doesn't exist here.
+LANG=xx_YY.UTF-8 ./midflight template shop test/seed.sql test/alice.sql test/bob.sql
 ./midflight clone shop a >/dev/null
 ./midflight clone shop b >/dev/null
 
 for c in a b; do
 	is "$c: seeded orders" 500000 q "$c" 'select count(*) from orders'
+	is "$c: Postgres talks English" C q "$c" 'show lc_messages'
 	is "$c: alice's update is not committed" 'customer 1' name "$c"
 	is "$c: alice is inside her transaction" 'idle in transaction' \
 		q "$c" "select state from pg_stat_activity where application_name = 'alice'"
@@ -109,6 +113,22 @@ wait_name a 'renamed + bob'
 wait_name b 'customer 1 + bob'
 is "a: what bob printed while he waited comes with his next call" "bob is back" ./midflight tell a bob ''
 
+# A statement that fails after its call returned is not the next call's fault.
+./midflight tell a alice "begin; insert into customers values (0, 'first', 'first');"
+status "a: bob waits behind alice's insert" 2 ./midflight tell a bob "insert into customers values (0, 'second', 'second');"
+./midflight tell a alice 'commit;'
+until [ "$(q a "select state from pg_stat_activity where application_name = 'bob'")" = idle ]; do
+	sleep 0.02
+done
+late=$(./midflight tell a bob 'select 7;' 2>&1) || fail "a: bob's late error was blamed on his next call: $late"
+[[ $late == 7$'\n'*'duplicate key'* ]] || fail "a: expected 7 and bob's late error, got '$late'"
+
+# What the sessions print is not for everybody.
+for f in sessions/alice.out sessions/alice.in run; do
+	! setpriv --reuid nobody --regid nogroup --clear-groups test -r "$MIDFLIGHT_HOME/clones/a/inst/$f" ||
+		fail "nobody can read $f of clone a"
+done
+
 q a 'delete from orders where id > 10' >/dev/null
 is "a: can write" 10 q a 'select count(*) from orders'
 is "b: doesn't see a's changes" 500000 q b 'select count(*) from orders'
@@ -118,14 +138,18 @@ status "a session that doesn't exist" 1 ./midflight tell a carol 'select 1;'
 echo 'select nope;' >"$MIDFLIGHT_HOME/broken.sql"
 status "a template whose session fails" 1 ./midflight template broken "" "$MIDFLIGHT_HOME/broken.sql"
 is "the failed template is not listed" "template shop" listed '^template'
+# The tool's own connections are called psql.
+echo 'select 1;' >"$MIDFLIGHT_HOME/psql.sql"
+timeout 60 ./midflight template odd "" "$MIDFLIGHT_HOME/psql.sql" >/dev/null || fail "a session called psql"
+./midflight forget odd
 
 # Only what was logged after the restore, the log starts as a copy of the template's.
 seen=$(wc -l <"$MIDFLIGHT_HOME/templates/shop/inst/log")
 for c in a b; do
 	log=$MIDFLIGHT_HOME/clones/$c/inst/log
 	[ -r "$log" ] || fail "clone $c has no log"
-	# The two errors asked for above.
-	if tail -n "+$((seen + 1))" "$log" | grep -E "PANIC|FATAL|ERROR" | grep -v 'column "nope"'; then
+	# The errors asked for above.
+	if tail -n "+$((seen + 1))" "$log" | grep -E "PANIC|FATAL|ERROR" | grep -Ev 'column "nope"|duplicate key'; then
 		fail "Postgres in clone $c complained after restore"
 	fi
 done
@@ -135,6 +159,12 @@ done
 kill -9 "$(ps -o ppid= -p "$(init_of b)" | tr -d ' ')"
 sleep 0.3
 is "b is listed as stopped" "clone    b stopped $MIDFLIGHT_HOME/clones/b/inst/run" listed '^clone *b '
+# The sessions of a clone outlive its Postgres, that's not running either.
+kill -9 "$(pgrep --ns "$(init_of a)" --nslist pid -f 'postgres -D')"
+while "$PGBIN/pg_isready" -q -h "$MIDFLIGHT_HOME/clones/a/inst/run" -U postgres; do
+	sleep 0.02
+done
+is "a is listed as broken" "clone    a broken $MIDFLIGHT_HOME/clones/a/inst/run" listed '^clone *a '
 ./midflight drop a
 ./midflight drop b
 ./midflight forget shop
